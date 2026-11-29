@@ -1,0 +1,121 @@
+diff --git a/lume/invoicing.py b/lume/invoicing.py
+index 556b7b3..f144a99 100644
+--- a/lume/invoicing.py
++++ b/lume/invoicing.py
+@@ -7,6 +7,8 @@ from lume.store import Invoice, Line
+ PAYMENT_DAYS = 14
+ FREE_DELIVERY_OVER = 3000  # cents, Porto only
+ DELIVERY_CHARGE = 600  # cents
++LATE_FEE_AFTER_DAYS = 30  # days past the due date
++LATE_FEE_PERCENT = 2
+ 
+ 
+ def due_date(inv: Invoice) -> date:
+@@ -24,6 +26,13 @@ def days_overdue(inv: Invoice, today: date) -> int:
+     return (today - due_date(inv)).days
+ 
+ 
++def late_fee(inv: Invoice, today: date) -> int:
++    """2% of the total, once, if unpaid more than 30 days after the due date. Half a cent rounds up."""
++    if days_overdue(inv, today) <= LATE_FEE_AFTER_DAYS:
++        return 0
++    return (inv.total * LATE_FEE_PERCENT + 50) // 100
++
++
+ def subtotal(lines: tuple[Line, ...]) -> int:
+     return sum(line.kg * line.price_per_kg for line in lines)
+ 
+diff --git a/lume/report.py b/lume/report.py
+index df135f7..bb8d8f9 100644
+--- a/lume/report.py
++++ b/lume/report.py
+@@ -2,7 +2,7 @@
+ 
+ from datetime import date
+ 
+-from lume.invoicing import days_overdue, due_date, is_overdue
++from lume.invoicing import days_overdue, due_date, is_overdue, late_fee
+ from lume.money import fmt
+ from lume.store import Cafe, Invoice
+ 
+@@ -20,14 +20,19 @@ def overdue_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date)
+     if not rows:
+         return f"Overdue on {today.isoformat()}: nothing. Everyone has paid.\n"
+ 
+-    header = f"{'Invoice':<15}{'Café':<18}{'Due':<12}{'Days over':>10}{'Amount':>12}"
++    header = f"{'Invoice':<15}{'Café':<18}{'Due':<12}{'Days over':>10}{'Amount':>12}{'Late fee':>10}{'To pay':>12}"
+     out = [f"Overdue on {today.isoformat()}", "", header, "-" * len(header)]
+     for inv in rows:
++        fee = late_fee(inv, today)
+         out.append(
+             f"{inv.number:<15}{cafes[inv.cafe].name:<18}{due_date(inv).isoformat():<12}"
+             f"{days_overdue(inv, today):>10}{fmt(inv.total):>12}"
++            f"{fmt(fee) if fee else '':>10}{fmt(inv.total + fee):>12}"
+         )
+     out.append("-" * len(header))
+     total = sum(inv.total for inv in rows)
+-    out.append(f"{len(rows)} invoices{fmt(total):>{len(header) - len(str(len(rows))) - 9}}")
++    fees = sum(late_fee(inv, today) for inv in rows)
++    count = f"{len(rows)} invoices"
++    # 55 is the width of the columns before Amount, so each total sits under its column.
++    out.append(f"{count:<55}{fmt(total):>12}{fmt(fees):>10}{fmt(total + fees):>12}")
+     return "\n".join(out) + "\n"
+diff --git a/tests/test_invoicing.py b/tests/test_invoicing.py
+index 7496691..fde7d97 100644
+--- a/tests/test_invoicing.py
++++ b/tests/test_invoicing.py
+@@ -1,6 +1,6 @@
+ from datetime import date
+ 
+-from lume.invoicing import days_overdue, delivery_charge, due_date, is_overdue
++from lume.invoicing import days_overdue, delivery_charge, due_date, is_overdue, late_fee
+ from lume.store import Line
+ 
+ from conftest import make_invoice
+@@ -27,6 +27,26 @@ def test_paid_is_never_overdue():
+     assert days_overdue(inv, date(2026, 11, 20)) == 0
+ 
+ 
++def test_late_fee_only_after_30_days_past_due():
++    inv = make_invoice(on=date(2026, 10, 7), total=18400)  # due 21 October
++    assert late_fee(inv, date(2026, 11, 20)) == 0  # 30 days
++    assert late_fee(inv, date(2026, 11, 21)) == 368  # 31 days
++
++
++def test_late_fee_is_charged_once():
++    inv = make_invoice(on=date(2026, 10, 7), total=18400)
++    assert late_fee(inv, date(2027, 3, 1)) == 368
++
++
++def test_late_fee_rounds_half_a_cent_up():
++    assert late_fee(make_invoice(total=1025), date(2026, 12, 1)) == 21  # 20.5 cents
++
++
++def test_no_late_fee_once_paid():
++    inv = make_invoice(on=date(2026, 10, 7), paid_on=date(2026, 11, 25))
++    assert late_fee(inv, date(2026, 11, 29)) == 0
++
++
+ def test_delivery_free_in_porto_over_30():
+     lines = (Line("Casa", 2, 2200),)  # €44
+     assert delivery_charge(lines, in_porto=True) == 0
+diff --git a/tests/test_reminders_and_report.py b/tests/test_reminders_and_report.py
+index 07a2e6a..70cd2b0 100644
+--- a/tests/test_reminders_and_report.py
++++ b/tests/test_reminders_and_report.py
+@@ -41,5 +41,15 @@ def test_report(cafes):
+     assert "2 invoices" in report and "€390.00" in report
+ 
+ 
++def test_report_shows_the_late_fee(cafes):
++    invoices = [make_invoice(on=date(2026, 10, 7), total=18400), make_invoice("LUM-2026-0002", on=date(2026, 10, 14), total=20600)]
++    lines = overdue_report(invoices, cafes, date(2026, 11, 21)).splitlines()
++    assert lines[4].endswith("€184.00     €3.68     €187.68")  # 31 days over
++    assert lines[5].endswith("€206.00               €206.00")  # 24 days over
++    assert lines[-1].startswith("2 invoices")
++    assert lines[-1].endswith("€390.00     €3.68     €393.68")
++    assert len(lines[-1]) == len(lines[2])
++
++
+ def test_report_when_nothing_is_overdue(cafes):
+     assert "nothing" in overdue_report([], cafes, date(2026, 11, 20))
